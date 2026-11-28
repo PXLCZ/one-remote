@@ -75,9 +75,16 @@ Frame: `AA CMD LEN data… CK`. CK is the sum of the previous bytes mod 256, but
 
 ### Govee
 - **Service:** `00010203-0405-0607-0809-0a0b0c0d1910`
-- **Write:** `…2b11`
+- **Write:** `…2b11`, **notify:** `…2b10`, **protocol version:** `…2b12` (byte 1 = 2 means encrypted)
 
-Packets are 20 bytes: `33 CMD data…`, zero-padded, with byte 19 = XOR of bytes 0–18. Send keep-alive `AA 01` every 2 s or the light disconnects.
+Packets are 20 bytes: `33 CMD data…`, zero-padded, with byte 19 = XOR of bytes 0–18. Send keep-alive `AA 01` every 2 s or the light disconnects. One Remote sends the first one as soon as it connects, subscribes to `…2b10` like Govee's app, and checks Govee-named lights for the Govee service first.
+
+**Protocol 2 (encrypted), for newer Govee firmware.** These lights silently ignore the plain frames above; with nothing they accept arriving, they drop the link, so the light connects and disconnects over and over. They take the same 20-byte frames wrapped in AES-GCM after a handshake. The two keys are fixed constants from Govee's app, not account secrets. The scheme comes from [lasswellt/govee-homeassistant](https://github.com/lasswellt/govee-homeassistant) (MIT, `api/ble_crypto.py`), which confirmed it on a real H1270. That project says the H6072 floor lamp ignores plain writes, but it hadn't tried encryption on that model.
+- **Detect:** read `…2b12`. If byte 1 is 2, encrypt; otherwise send plain frames.
+- **Handshake:** subscribe to `…2b10`, then write `E7 11 01 | IV(12) | 10 | AES-GCM(handshake key, IV, AAD = those 16 bytes, our 8-byte IV key)`. That's 40 bytes; the tag is 16 bytes. A 12-byte tag is silently ignored.
+- **Reply** (notify): `E7 11 00 | IV(12) | sealed`, opened with the handshake key, IV, and AAD = its first 15 bytes. The plaintext is the lamp's 8-byte IV key, then its 11-byte identity (model, e.g. `H1270`, and its MAC reversed).
+- **Session key:** AES-ECB(device key, identity zero-padded to 16 bytes). Web Crypto has no ECB; for one block it equals the first block of AES-CBC with a zero IV.
+- **Each frame:** counter (4 bytes big-endian, from 1 per connection) | AES-GCM(session key, nonce = our IV key + counter, AAD = counter, frame). Replies are the same with the lamp's IV key.
 - **Power:** `33 01 01|00`
 - **Brightness:** `33 04 LL`. LL is 0–254 for Classic and 0–100 for Segmented.
 - **Color:**

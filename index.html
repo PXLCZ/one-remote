@@ -351,7 +351,56 @@ const u16 = n => `0000${n.toString(16).padStart(4,'0')}-0000-1000-8000-00805f9b3
 const ELK_PAIRS   = [[u16(0xfff0),u16(0xfff3)],[u16(0xffe0),u16(0xffe1)]];
 const GOVEE_SVC   = '00010203-0405-0607-0809-0a0b0c0d1910';
 const GOVEE_WRITE = '00010203-0405-0607-0809-0a0b0c0d2b11';
+const GOVEE_NOTIFY  = '00010203-0405-0607-0809-0a0b0c0d2b10';
+const GOVEE_VERSION = '00010203-0405-0607-0809-0a0b0c0d2b12';   // byte 1 is the protocol version; 2 = encrypted
 const OPTIONAL_SERVICES = [FAIRY_SVC, GOVEE_SVC, u16(0xfff0), u16(0xffe0)];
+
+/* Govee "protocol 2". Newer Govee firmware ignores the plain 20-byte frames and only accepts them wrapped in
+   AES-GCM after a short handshake. Both keys are fixed constants built into Govee's app and every device, not
+   account secrets. Protocol from lasswellt/govee-homeassistant (MIT), custom_components/govee/api/ble_crypto.py. */
+const GOVEE_KEY_HANDSHAKE = 'fc03783c7c42cb83e202a1643648aff6', GOVEE_KEY_DEVICE = 'ae028b630bae6ecc4bff1b249e22f955';
+const unhex = s => Uint8Array.from(s.match(/../g), h => parseInt(h, 16));
+const joinBytes = (...parts) => { const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let o = 0; for (const p of parts){ out.set(p, o); o += p.length; } return out; };
+const be32 = n => Uint8Array.of(n >>> 24 & 255, n >>> 16 & 255, n >>> 8 & 255, n & 255);
+async function aesGcm(rawKey, iv, aad, data, decrypt){
+  const key = await crypto.subtle.importKey('raw', rawKey, 'AES-GCM', false, [decrypt ? 'decrypt' : 'encrypt']);
+  return new Uint8Array(await crypto.subtle[decrypt ? 'decrypt' : 'encrypt']({ name:'AES-GCM', iv, additionalData:aad, tagLength:128 }, key, data));
+}
+// AES-ECB on one block is the first block of AES-CBC with an all-zero IV (Web Crypto has no ECB)
+async function aesBlock(rawKey, block){
+  const key = await crypto.subtle.importKey('raw', rawKey, 'AES-CBC', false, ['encrypt']);
+  return new Uint8Array(await crypto.subtle.encrypt({ name:'AES-CBC', iv:new Uint8Array(16) }, key, block)).slice(0, 16);
+}
+// the session key: the device's 11-byte identity (model + MAC), zero-padded and encrypted with the static device key
+const goveeDeviceKey = info => { const b = new Uint8Array(16); b.set(info.slice(0, 16)); return aesBlock(unhex(GOVEE_KEY_DEVICE), b); };
+// handshake over an already-subscribed notify characteristic; resolves to { sku, wrap(frame), unwrap(packet) }
+async function goveeHandshake(rawWrite, notify){
+  const iv = crypto.getRandomValues(new Uint8Array(12)), txKey = crypto.getRandomValues(new Uint8Array(8));
+  const header = joinBytes(Uint8Array.of(0xe7, 0x11, 0x01), iv, Uint8Array.of(16));
+  let onReply;
+  const reply = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('no handshake reply within 5 s')), 5000);
+    onReply = e => {
+      const d = e.target.value, v = new Uint8Array(d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength));
+      if (v[0] === 0xe7 && v[1] === 0x11 && v[2] === 0x00){ clearTimeout(timer); resolve(v); }
+    };
+    notify.addEventListener('characteristicvaluechanged', onReply);
+  });
+  reply.catch(() => {});
+  try {
+    await rawWrite(joinBytes(header, await aesGcm(unhex(GOVEE_KEY_HANDSHAKE), iv, header, txKey)));
+    const r = await reply;
+    const plain = await aesGcm(unhex(GOVEE_KEY_HANDSHAKE), r.slice(3, 15), r.slice(0, 15), r.slice(15), true);
+    const rxKey = plain.slice(0, 8), info = plain.slice(8), devKey = await goveeDeviceKey(info);
+    let tx = 0;
+    return {
+      sku: new TextDecoder().decode(info.slice(0, 5)),
+      // each frame: 4-byte counter (from 1), then AES-GCM with nonce = our IV key + counter and the counter as AAD
+      wrap: async frame => { const c = be32(++tx); return joinBytes(c, await aesGcm(devKey, joinBytes(txKey, c), c, Uint8Array.from(frame))); },
+      unwrap: pkt => aesGcm(devKey, joinBytes(rxKey, pkt.slice(0, 4)), pkt.slice(0, 4), pkt.slice(4), true),
+    };
+  } finally { notify.removeEventListener('characteristicvaluechanged', onReply); }
+}
 // Turn any thrown value (Error, string, plain object, undefined) into readable text
 function errText(e){
   if (e == null) return 'Unknown error (browser gave no details)';
@@ -397,42 +446,81 @@ class Light {
 
   async connect(){
     this.setStatus('connecting…');
+    this.char = null; this.gcrypt = null;
     const server = await this.device.gatt.connect();
-    // Detect protocol by which service the light exposes
-    try {
-      const svc = await server.getPrimaryService(FAIRY_SVC);
-      this.char = await svc.getCharacteristic(FAIRY_WRITE);
-      this.type = 'fairy';
-      try { const n = await svc.getCharacteristic(FAIRY_NOTIFY);
-            await n.startNotifications();
-            n.addEventListener('characteristicvaluechanged', e => log(`${this.name} ← ${toHex([...new Uint8Array(e.target.value.buffer)])}`)); } catch {}
-    } catch {
+    this.connectedAt = performance.now();
+    let goveeSvc = null;
+    const tryGovee = async () => {
+      const svc = await server.getPrimaryService(GOVEE_SVC);
+      this.char = await svc.getCharacteristic(GOVEE_WRITE); this.type = 'govee'; goveeSvc = svc;
+    };
+    // Detect the protocol by which service the light exposes. Govee-named lights are checked for Govee first,
+    // since some Govee lamps drop a link that stays quiet for long.
+    if (/govee|ihoment|minger|gbk/i.test(this.device.name || '')) await tryGovee().catch(() => {});
+    if (!goveeSvc){
       try {
-        const svc = await server.getPrimaryService(GOVEE_SVC);
-        this.char = await svc.getCharacteristic(GOVEE_WRITE); this.type = 'govee';
+        const svc = await server.getPrimaryService(FAIRY_SVC);
+        this.char = await svc.getCharacteristic(FAIRY_WRITE);
+        this.type = 'fairy';
+        try { const n = await svc.getCharacteristic(FAIRY_NOTIFY);
+              await n.startNotifications();
+              n.addEventListener('characteristicvaluechanged', e => log(`${this.name} ← ${toHex([...new Uint8Array(e.target.value.buffer)])}`)); } catch {}
       } catch {
-        for (const [s,c] of ELK_PAIRS){
-          try { const svc = await server.getPrimaryService(s); this.char = await svc.getCharacteristic(c); this.type='elk'; break; } catch {}
+        try { await tryGovee(); }
+        catch {
+          for (const [s,c] of ELK_PAIRS){
+            try { const svc = await server.getPrimaryService(s); this.char = await svc.getCharacteristic(c); this.type='elk'; break; } catch {}
+          }
         }
       }
     }
     if (!this.char) { server.disconnect(); throw new Error(`"${this.device.name||'device'}" doesn't speak a supported protocol`); }
+    if (this.type==='govee') await this.goveeSetup(goveeSvc);
     this.connected = true;
     log(`Connected ${this.name} (${TYPE_LABEL[this.type]})`);
     if (this.type==='fairy') this.send(FAIRY.hello());
     if (this.type==='govee'){
       this.style = (store.get()[this.id]||{}).goveeStyle || 'auto';
       clearInterval(this.ka);
+      this.send(GOVEE.keepAlive());   // right away: some lamps drop a quiet link within a couple of seconds
       this.ka = setInterval(() => this.send(GOVEE.keepAlive()), 2000);
     }
     this.setStatus(); updateCount();
   }
 
+  // Govee: listen for replies like Govee's own app does, and on "protocol 2" firmware (which ignores
+  // plain frames) set up the encrypted session first
+  async goveeSetup(svc){
+    let notify = null, version = null;
+    try { notify = await svc.getCharacteristic(GOVEE_NOTIFY); await notify.startNotifications(); } catch { notify = null; }
+    try { const dv = await (await svc.getCharacteristic(GOVEE_VERSION)).readValue(); version = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength); } catch {}
+    if (version && version[1] === 2){
+      try {
+        if (!notify) throw new Error('its reply channel is missing');
+        this.gcrypt = await goveeHandshake(d => this.rawWrite(d), notify);
+        log(`${this.name}: encrypted Govee control is on (${this.gcrypt.sku})`);
+      } catch(e){ log(`${this.name}: this Govee needs encrypted control, but the handshake failed: ${errText(e)}`); }
+    } else log(`${this.name}: plain Govee control` + (version ? ` (version bytes ${toHex([...version])})` : ''));
+    if (!notify) return;
+    if (this.gNotify) this.gNotify[0].removeEventListener('characteristicvaluechanged', this.gNotify[1]);
+    const onNotify = async e => {
+      const d = e.target.value;
+      let v = new Uint8Array(d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength));
+      if (v[0] === 0xe7) return;                                              // handshake traffic
+      if (this.gcrypt){ try { v = await this.gcrypt.unwrap(v); } catch { return; } }
+      if (!(v[0] === 0xaa && v[1] === 0x01)) log(`${this.name} ← ${toHex([...v])}`);   // keep-alive replies would flood the log
+    };
+    notify.addEventListener('characteristicvaluechanged', onNotify);
+    this.gNotify = [notify, onNotify];
+  }
+
   get gStyle(){ return this.style && this.style!=='auto' ? this.style : goveeAutoStyle(this.device.name); }
   onDisconnect(){
     clearInterval(this.ka);
+    this.gcrypt = null;   // an encrypted session lives only as long as its connection
+    const up = this.connectedAt ? ` after ${((performance.now() - this.connectedAt) / 1000).toFixed(1)} s` : '';
     this.connected = false; this.setStatus('disconnected'); updateCount();
-    log(`${this.name} disconnected`);
+    log(`${this.name} disconnected${up}`);
     if (!this.manualDisconnect) setTimeout(() => this.reconnect(true), 1500);
   }
   async reconnect(auto){
@@ -440,14 +528,17 @@ class Light {
     catch(e){ if(!auto) showError(`Reconnect failed: ${errText(e)}`); log(`Reconnect failed: ${errText(e)}`); }
   }
 
+  async rawWrite(data){
+    if (this.char.writeValueWithoutResponse && this.char.properties?.writeWithoutResponse) await this.char.writeValueWithoutResponse(data);
+    else if (this.char.writeValueWithResponse) await this.char.writeValueWithResponse(data);
+    else await this.char.writeValue(data);
+  }
   async write(bytes){
     if (!this.connected || !this.char) return;
-    const data = new Uint8Array(bytes);
     try {
-      if (this.char.writeValueWithoutResponse && this.char.properties?.writeWithoutResponse) await this.char.writeValueWithoutResponse(data);
-      else if (this.char.writeValueWithResponse) await this.char.writeValueWithResponse(data);
-      else await this.char.writeValue(data);
-      log(`${this.name} → ${toHex(bytes)}`);
+      // frames go out one at a time through the queue, so encrypted frames keep their counter order
+      await this.rawWrite(this.gcrypt ? await this.gcrypt.wrap(bytes) : new Uint8Array(bytes));
+      log(`${this.name} → ${toHex(bytes)}${this.gcrypt ? ' (encrypted)' : ''}`);
     } catch(e){ log(`Write error on ${this.name}: ${errText(e)}`); }
   }
   send(bytes){ this.queue = this.queue.then(() => this.write(bytes)); return this.queue; }
