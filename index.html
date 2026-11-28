@@ -229,6 +229,7 @@
 
 <details class="card">
   <summary>Bluetooth log</summary>
+  <div class="row" style="margin-top:6px"><button class="sm" id="copyLog">Copy log</button><span class="meta">to paste it somewhere</span></div>
   <pre id="log"></pre>
 </details>
 
@@ -353,7 +354,8 @@ const GOVEE_SVC   = '00010203-0405-0607-0809-0a0b0c0d1910';
 const GOVEE_WRITE = '00010203-0405-0607-0809-0a0b0c0d2b11';
 const GOVEE_NOTIFY  = '00010203-0405-0607-0809-0a0b0c0d2b10';
 const GOVEE_VERSION = '00010203-0405-0607-0809-0a0b0c0d2b12';   // byte 1 is the protocol version; 2 = encrypted
-const OPTIONAL_SERVICES = [FAIRY_SVC, GOVEE_SVC, u16(0xfff0), u16(0xffe0)];
+const GOVEE_OTA_SVC = '00010203-0405-0607-0809-0a0b0c0d1912';   // some models keep a 2b12 here instead (logged only)
+const OPTIONAL_SERVICES = [FAIRY_SVC, GOVEE_SVC, GOVEE_OTA_SVC, u16(0xfff0), u16(0xffe0)];
 
 /* Govee "protocol 2". Newer Govee firmware ignores the plain 20-byte frames and only accepts them wrapped in
    AES-GCM after a short handshake. Both keys are fixed constants built into Govee's app and every device, not
@@ -421,7 +423,13 @@ const SWATCHES = ['#ff0000','#ff5a00','#ffb000','#ffee00','#00ff3c','#00ffd0',
 
 const $ = (s, el=document) => el.querySelector(s);
 const logEl = $('#log');
-function log(msg){ const t=new Date().toLocaleTimeString(); logEl.textContent = `${t}  ${msg}\n` + logEl.textContent.slice(0,6000); }
+function log(msg){ const t=new Date().toLocaleTimeString(); logEl.textContent = `${t}  ${msg}\n` + logEl.textContent.slice(0,20000); }
+$('#copyLog').onclick = async () => {
+  const text = logEl.textContent, b = $('#copyLog');
+  try { await navigator.clipboard.writeText(text); }
+  catch { const ta = document.createElement('textarea'); ta.value = text; document.body.append(ta); ta.select(); document.execCommand('copy'); ta.remove(); }
+  b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy log'; }, 1500);
+};
 
 const store = {
   get(){ try { return JSON.parse(localStorage.getItem('oneRemote')||'{}'); } catch { return {}; } },
@@ -447,6 +455,7 @@ class Light {
   async connect(){
     this.setStatus('connecting…');
     this.char = null; this.gcrypt = null;
+    this.connId = (this.connId || 0) + 1; this.gReplied = false; this.kaLogged = false; this.kaReplyLogged = false;
     const server = await this.device.gatt.connect();
     this.connectedAt = performance.now();
     let goveeSvc = null;
@@ -475,7 +484,7 @@ class Light {
       }
     }
     if (!this.char) { server.disconnect(); throw new Error(`"${this.device.name||'device'}" doesn't speak a supported protocol`); }
-    if (this.type==='govee') await this.goveeSetup(goveeSvc);
+    if (this.type==='govee') await this.goveeSetup(server, goveeSvc);
     this.connected = true;
     log(`Connected ${this.name} (${TYPE_LABEL[this.type]})`);
     if (this.type==='fairy') this.send(FAIRY.hello());
@@ -484,31 +493,65 @@ class Light {
       clearInterval(this.ka);
       this.send(GOVEE.keepAlive());   // right away: some lamps drop a quiet link within a couple of seconds
       this.ka = setInterval(() => this.send(GOVEE.keepAlive()), 2000);
+      if (!this.gcrypt) this.goveeProbe();
     }
     this.setStatus(); updateCount();
   }
 
+  // A lamp that never answers a plain keep-alive may want encryption without saying so: try the handshake.
+  async goveeProbe(){
+    const conn = this.connId;
+    await new Promise(r => setTimeout(r, 1500));
+    if (!this.connected || this.connId !== conn || this.gcrypt || this.gReplied || !this.gNotify) return;
+    log(`${this.name}: no reply to the plain keep-alive, so trying the encrypted handshake`);
+    try {
+      const session = await goveeHandshake(d => this.rawWrite(d), this.gNotify[0]);
+      if (this.connId !== conn) return;          // the link changed meanwhile; the new one runs its own checks
+      this.gcrypt = session; this.kaLogged = false;
+      log(`${this.name}: encrypted Govee control is on (${session.sku})`);
+    } catch(e){ if (this.connId === conn) log(`${this.name}: no encrypted handshake either (${e?.message || errText(e)})`); }
+  }
+
   // Govee: listen for replies like Govee's own app does, and on "protocol 2" firmware (which ignores
   // plain frames) set up the encrypted session first
-  async goveeSetup(svc){
+  async goveeSetup(server, svc){
+    if (this.gNotify){ this.gNotify[0].removeEventListener('characteristicvaluechanged', this.gNotify[1]); this.gNotify = null; }
     let notify = null, version = null;
-    try { notify = await svc.getCharacteristic(GOVEE_NOTIFY); await notify.startNotifications(); } catch { notify = null; }
+    try { notify = await svc.getCharacteristic(GOVEE_NOTIFY); await notify.startNotifications(); }
+    catch(e){ notify = null; log(`${this.name}: can't subscribe to its replies (${errText(e)})`); }
+    // what this light offers over Bluetooth, which helps when a new model misbehaves
+    try {
+      const props = ['read', 'write', 'writeWithoutResponse', 'notify', 'indicate'];
+      log(`${this.name}: Govee service has ` + (await svc.getCharacteristics())
+        .map(c => `${c.uuid.slice(-4)} (${props.filter(k => c.properties[k]).join('/')})`).join(', '));
+    } catch {}
     try { const dv = await (await svc.getCharacteristic(GOVEE_VERSION)).readValue(); version = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength); } catch {}
+    if (!version){   // a 2b12 in the OTA service isn't reliable version data (it isn't on the H6104), so only log it
+      try { const dv = await (await (await server.getPrimaryService(GOVEE_OTA_SVC)).getCharacteristic(GOVEE_VERSION)).readValue();
+            log(`${this.name}: 2b12 in the OTA service reads ${toHex([...new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength)])}`); } catch {}
+    }
     if (version && version[1] === 2){
       try {
         if (!notify) throw new Error('its reply channel is missing');
         this.gcrypt = await goveeHandshake(d => this.rawWrite(d), notify);
         log(`${this.name}: encrypted Govee control is on (${this.gcrypt.sku})`);
-      } catch(e){ log(`${this.name}: this Govee needs encrypted control, but the handshake failed: ${errText(e)}`); }
+      } catch(e){ log(`${this.name}: this Govee needs encrypted control, but the handshake failed: ${e?.message || errText(e)}`); }
     } else log(`${this.name}: plain Govee control` + (version ? ` (version bytes ${toHex([...version])})` : ''));
     if (!notify) return;
-    if (this.gNotify) this.gNotify[0].removeEventListener('characteristicvaluechanged', this.gNotify[1]);
     const onNotify = async e => {
       const d = e.target.value;
       let v = new Uint8Array(d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength));
       if (v[0] === 0xe7) return;                                              // handshake traffic
       if (this.gcrypt){ try { v = await this.gcrypt.unwrap(v); } catch { return; } }
-      if (!(v[0] === 0xaa && v[1] === 0x01)) log(`${this.name} ← ${toHex([...v])}`);   // keep-alive replies would flood the log
+      else if (!(v.length === 20 && v.subarray(0, 19).reduce((a, b) => a ^ b, 0) === v[19])){
+        log(`${this.name} ← ${toHex([...v])} (not a plain Govee frame)`); return;
+      }
+      this.gReplied = true;
+      if (v[0] === 0xaa && v[1] === 0x01){                                    // keep-alive replies: show the first one only
+        if (!this.kaReplyLogged){ this.kaReplyLogged = true; log(`${this.name} ← ${toHex([...v])} (keep-alive reply; later ones hidden)`); }
+        return;
+      }
+      log(`${this.name} ← ${toHex([...v])}`);
     };
     notify.addEventListener('characteristicvaluechanged', onNotify);
     this.gNotify = [notify, onNotify];
@@ -538,7 +581,10 @@ class Light {
     try {
       // frames go out one at a time through the queue, so encrypted frames keep their counter order
       await this.rawWrite(this.gcrypt ? await this.gcrypt.wrap(bytes) : new Uint8Array(bytes));
-      log(`${this.name} → ${toHex(bytes)}${this.gcrypt ? ' (encrypted)' : ''}`);
+      const ka = this.type==='govee' && bytes[0]===0xaa && bytes[1]===0x01;
+      if (ka && this.kaLogged) return;                         // one keep-alive line per connection is enough
+      if (ka) this.kaLogged = true;
+      log(`${this.name} → ${toHex(bytes)}${this.gcrypt ? ' (encrypted)' : ''}${ka ? ' (keep-alive every 2 s; later ones hidden)' : ''}`);
     } catch(e){ log(`Write error on ${this.name}: ${errText(e)}`); }
   }
   send(bytes){ this.queue = this.queue.then(() => this.write(bytes)); return this.queue; }
