@@ -542,6 +542,7 @@ class Light {
       const d = e.target.value;
       let v = new Uint8Array(d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength));
       if (v[0] === 0xe7) return;                                              // handshake traffic
+      if (!v.length){ log(`${this.name} ← (empty notification)`); return; } // H6076 lamps send one when we subscribe
       if (this.gcrypt){ try { v = await this.gcrypt.unwrap(v); } catch { return; } }
       else if (!(v.length === 20 && v.subarray(0, 19).reduce((a, b) => a ^ b, 0) === v[19])){
         log(`${this.name} ← ${toHex([...v])} (not a plain Govee frame)`); return;
